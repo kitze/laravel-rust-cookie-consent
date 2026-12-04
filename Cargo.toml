@@ -1,0 +1,23 @@
+[package]
+name = "laravel-rust-cookie-consent"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-cookie-consent"
+readme = "README.md"
+description = "GDPR / ePrivacy cookie consent engine for Laravel for Rust: encrypted consent cookies, policy versioning, EU/EEA geo detection, Sec-GPC support, Inertia-ready endpoints, and typed events."
+keywords = ["laravel", "gdpr", "cookies", "consent", "privacy"]
+categories = ["web-programming"]
+
+[dependencies]
+base64 = "0.22"
+laravel-rust = { version = "0.2.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros"] }
