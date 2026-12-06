@@ -1,8 +1,8 @@
 use laravel::event;
 use laravel::testing::prelude::*;
 use laravel_rust_cookie_consent::{
-    ConsentCategories, ConsentState, CookieConsentServiceProvider, CookieConsentUpdated,
-    is_eu_eea_country,
+    ConsentCategories, ConsentState, CookieConsentConfig, CookieConsentService,
+    CookieConsentServiceProvider, CookieConsentUpdated, decode_consent_cookie, is_eu_eea_country,
 };
 use serde_json::json;
 
@@ -185,4 +185,124 @@ async fn policy_version_bump_invalidates_old_consent(app: Application) -> larave
     assert!(state.banner_required);
     assert_eq!(state.policy_version, "2026-02");
     Ok(())
+}
+
+fn create_proxied_https() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(CookieConsentServiceProvider);
+        })
+        .with_envs([
+            ("APP_URL", "http://internal.local"),
+            ("SESSION_SECURE_COOKIE", "true"),
+            ("COOKIE_CONSENT_ENABLED", "true"),
+            ("COOKIE_CONSENT_GEO_MODE", "always"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = create_always)]
+async fn inertia_update_and_destroy_use_303_and_reject_external_referer(
+    app: Application,
+) -> laravel::Result<()> {
+    // Same-origin Referer on DELETE /consent must return 303 See Other (never 302) so
+    // browsers do not replay DELETE against the referring page.
+    let del_same = app
+        .delete("/consent")
+        .header("x-inertia", "true")
+        .header("referer", "http://localhost/posts/42?tab=privacy")
+        .await;
+    del_same.assert_status(303);
+    assert_eq!(del_same.header("location"), Some("/posts/42?tab=privacy"));
+
+    // External Referer on POST /consent and DELETE /consent must fall back to "/".
+    for bad_ref in [
+        "https://attacker.example/phish",
+        "//attacker.example/phish",
+        "http://localhost//attacker.example/phish",
+        "http://localhost@attacker.example/phish",
+        r"http://localhost\attacker.example",
+    ] {
+        let post_resp = app
+            .post("/consent")
+            .header("x-inertia", "true")
+            .header("referer", bad_ref)
+            .json(json!({ "preset": "reject_all" }))
+            .await;
+        post_resp.assert_status(303);
+        assert_eq!(
+            post_resp.header("location"),
+            Some("/"),
+            "POST open-redirect check failed for referer={bad_ref}"
+        );
+
+        let del_resp = app
+            .delete("/consent")
+            .header("x-inertia", "true")
+            .header("referer", bad_ref)
+            .await;
+        del_resp.assert_status(303);
+        assert_eq!(
+            del_resp.header("location"),
+            Some("/"),
+            "DELETE open-redirect check failed for referer={bad_ref}"
+        );
+    }
+
+    Ok(())
+}
+
+#[laravel::test(app = create_proxied_https)]
+async fn honors_session_secure_cookie_behind_http_app_url(
+    app: Application,
+) -> laravel::Result<()> {
+    let resp = app
+        .post("/consent")
+        .json(json!({ "preset": "accept_all" }))
+        .await;
+    resp.assert_ok();
+    let set_cookie = resp
+        .header("set-cookie")
+        .expect("set-cookie header")
+        .to_ascii_lowercase();
+    assert!(
+        set_cookie.contains("; secure"),
+        "expected Secure flag from SESSION_SECURE_COOKIE=true, got: {set_cookie}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = create_eu_only)]
+async fn unknown_and_sentinel_country_codes_fail_closed_in_eu_only_mode(
+    app: Application,
+) -> laravel::Result<()> {
+    for code in ["ZZ", "XX", "T1", "EU", "UK", "A1", "QO"] {
+        let resp = app.get("/consent").header("cf-ipcountry", code).await;
+        resp.assert_ok();
+        let state = parse_state(resp.json());
+        assert_eq!(state.country, None, "sentinel {code} must not be accepted");
+        assert!(
+            state.banner_required,
+            "sentinel {code} must fail closed and require banner"
+        );
+        assert!(
+            !state.allows_analytics() && !state.allows_marketing(),
+            "sentinel {code} must deny tracking before opt-in"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn build_cookie_works_outside_app_context_and_decoder_rejects_oversized_input() {
+    let service = CookieConsentService::new(CookieConsentConfig::default());
+    let cookie = service
+        .build_cookie(ConsentCategories::accept_all(), 1_700_000_000)
+        .expect("build_cookie must not panic outside Laravel app context");
+    let _ = cookie;
+
+    let huge = "A".repeat(4096);
+    assert_eq!(decode_consent_cookie(&huge), None);
+    assert_eq!(decode_consent_cookie(""), None);
 }

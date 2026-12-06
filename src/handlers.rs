@@ -1,4 +1,5 @@
 use laravel::container::Inject;
+use laravel::http::StatusCode;
 use laravel::prelude::*;
 use laravel::validation::InvalidInput;
 use serde::Deserialize;
@@ -97,7 +98,8 @@ pub async fn update(
     };
 
     if request.header("x-inertia").is_some() {
-        return Ok(Redirect::back()
+        return Ok(Redirect::to(safe_back_target(&request))
+            .status(StatusCode::SEE_OTHER)
             .with_cookie(cookie)
             .with_header("cache-control", "private, no-store")
             .into_response());
@@ -134,7 +136,8 @@ pub async fn destroy(
 
     let removal = consent.removal_cookie();
     if request.header("x-inertia").is_some() {
-        return Ok(Redirect::back()
+        return Ok(Redirect::to(safe_back_target(&request))
+            .status(StatusCode::SEE_OTHER)
             .without_cookie(removal)
             .with_header("cache-control", "private, no-store")
             .into_response());
@@ -144,4 +147,82 @@ pub async fn destroy(
         .without_cookie(removal)
         .with_header("cache-control", "private, no-store")
         .into_response())
+}
+
+/// Resolves a safe same-origin redirect target from the `Referer` header, falling back to `"/"`.
+///
+/// Rejects external origins, protocol-relative URLs (`//...`), backslashes, userinfo credentials,
+/// and control characters so Inertia redirects can never be abused as open redirects.
+fn safe_back_target(request: &Request) -> String {
+    let Some(raw) = request.header("referer") else {
+        return "/".to_owned();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return "/".to_owned();
+    }
+
+    if trimmed.starts_with('/') {
+        return if trimmed.starts_with("//") {
+            "/".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+
+    let Some((ref_scheme, ref_rest)) = trimmed.split_once("://") else {
+        return "/".to_owned();
+    };
+    if !ref_scheme.eq_ignore_ascii_case("http") && !ref_scheme.eq_ignore_ascii_case("https") {
+        return "/".to_owned();
+    }
+
+    let authority_end = ref_rest.find(['/', '?', '#']).unwrap_or(ref_rest.len());
+    let (ref_authority, suffix) = ref_rest.split_at(authority_end);
+    if ref_authority.is_empty() || ref_authority.contains('@') {
+        return "/".to_owned();
+    }
+
+    let origin = request.origin();
+    let Some((orig_scheme, orig_authority)) = origin.split_once("://") else {
+        return "/".to_owned();
+    };
+
+    if !ref_scheme.eq_ignore_ascii_case(orig_scheme)
+        || !authorities_match(orig_scheme, orig_authority, ref_authority)
+    {
+        return "/".to_owned();
+    }
+
+    if suffix.is_empty() {
+        "/".to_owned()
+    } else if suffix.starts_with('/') {
+        if suffix.starts_with("//") {
+            "/".to_owned()
+        } else {
+            suffix.to_owned()
+        }
+    } else if suffix.starts_with('?') {
+        format!("/{suffix}")
+    } else {
+        "/".to_owned()
+    }
+}
+
+fn authorities_match(scheme: &str, expected: &str, actual: &str) -> bool {
+    normalize_default_port(scheme, expected)
+        .eq_ignore_ascii_case(normalize_default_port(scheme, actual))
+}
+
+fn normalize_default_port<'a>(scheme: &str, authority: &'a str) -> &'a str {
+    if scheme.eq_ignore_ascii_case("https") {
+        authority.strip_suffix(":443").unwrap_or(authority)
+    } else if scheme.eq_ignore_ascii_case("http") {
+        authority.strip_suffix(":80").unwrap_or(authority)
+    } else {
+        authority
+    }
 }

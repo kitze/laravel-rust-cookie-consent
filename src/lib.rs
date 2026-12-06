@@ -38,9 +38,14 @@ impl ServiceProvider for CookieConsentServiceProvider {
             Ok(CookieConsentService::new(config))
         });
 
-        let path = cfg
-            .normalized_path()
-            .unwrap_or_else(|_| DEFAULT_CONSENT_PATH.to_owned());
+        let path = cfg.normalized_path().unwrap_or_else(|err| {
+            tracing::warn!(
+                error = %err,
+                fallback = DEFAULT_CONSENT_PATH,
+                "Invalid COOKIE_CONSENT_PATH; falling back to default"
+            );
+            DEFAULT_CONSENT_PATH.to_owned()
+        });
         app.routing().web(move |route| {
             route.get(&path, handlers::show);
             route.post(&path, handlers::update);
