@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-cookie-consent"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -13,7 +13,7 @@ categories = ["web-programming"]
 
 [dependencies]
 base64 = "0.22"
-laravel-rust = { version = "0.2.0", default-features = false }
+laravel-rust = { version = "0.3.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

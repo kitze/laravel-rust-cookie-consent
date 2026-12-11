@@ -201,7 +201,7 @@ GDPR / ePrivacy cookie consent engine for Laravel for Rust: encrypted consent co
 
 # laravel-rust-cookie-consent
 
-GDPR / ePrivacy cookie consent engine for **Laravel for Rust** (`laravel-rust >= 0.2.0`): encrypted consent cookies, policy versioning, EU/EEA/UK/CH geo targeting, `Sec-GPC` (Global Privacy Control) support, Inertia-ready endpoints, and typed events.
+GDPR / ePrivacy cookie consent engine for **Laravel for Rust** (`laravel-rust >= 0.3.0`): encrypted consent cookies, policy versioning, EU/EEA/UK/CH geo targeting, `Sec-GPC` (Global Privacy Control) support, Inertia-ready endpoints, and typed events.
 
 Designed to pair directly with [`laravel-rust-posthog`](https://github.com/kitze/laravel-rust-posthog) so both your Rust backend and Inertia/React frontend obey the same consent state.
 
