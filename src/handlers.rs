@@ -8,7 +8,7 @@ use crate::service::CookieConsentService;
 use crate::types::{ConsentCategories, ConsentState, CookieConsentUpdated};
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateConsentInput {
     /// Optional shortcut: `"accept_all"` or `"reject_all"`.
     #[serde(default)]
@@ -19,6 +19,10 @@ pub struct UpdateConsentInput {
     pub marketing: Option<bool>,
     #[serde(default)]
     pub preferences: Option<bool>,
+    /// Optional policy version displayed to the visitor when submitting consent. When supplied
+    /// and older than the active policy, opt-in acceptances are rejected with `409 Conflict`.
+    #[serde(default)]
+    pub policy_version: Option<String>,
 }
 
 /// `GET /consent` — returns the visitor's resolved [`ConsentState`] as JSON.
@@ -36,7 +40,7 @@ pub async fn update(
     consent: Inject<CookieConsentService>,
     request: Request,
 ) -> laravel::Result<Response> {
-    if !consent.config().enabled {
+    if !consent.config().enabled || consent.config().geo_mode_parsed() == crate::GeoMode::Never {
         return Err(laravel::abort(404));
     }
 
@@ -47,12 +51,35 @@ pub async fn update(
         laravel::Error::from(InvalidInput::new().with("preset", "Invalid JSON consent payload."))
     })?;
 
-    let categories = match input
+    if input
+        .preset
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Err(InvalidInput::new()
+            .with("preset", "Preset must be 'accept_all' or 'reject_all'.")
+            .into());
+    }
+
+    let preset = input
         .preset
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    let has_preset = preset.is_some();
+    let has_categories =
+        input.analytics.is_some() || input.marketing.is_some() || input.preferences.is_some();
+
+    if has_preset == has_categories {
+        return Err(InvalidInput::new()
+            .with(
+                "preset",
+                "Provide either a preset or explicit categories, not both.",
+            )
+            .into());
+    }
+
+    let categories = match preset {
         Some("accept_all" | "accept") => ConsentCategories::accept_all(),
         Some("reject_all" | "reject" | "necessary_only") => ConsentCategories::necessary_only(),
         Some(_) => {
@@ -68,22 +95,43 @@ pub async fn update(
         },
     };
 
-    let now = laravel::now().timestamp().as_second();
     let prior = consent.evaluate(&request);
+    let grants_optional = categories.analytics || categories.marketing || categories.preferences;
+    if grants_optional
+        && let Some(submitted_version) = input.policy_version.as_deref()
+        && submitted_version.trim() != prior.policy_version
+    {
+        return Ok(Json(serde_json::json!({
+            "error": "policy_version_mismatch",
+            "message": "Consent policy version is outdated; refresh consent state before accepting.",
+            "state": prior,
+        }))
+        .with_status(StatusCode::CONFLICT)
+        .with_header("cache-control", "private, no-store")
+        .into_response());
+    }
+
+    let now = laravel::now().timestamp().as_second();
     let cookie = consent
         .build_cookie(categories, now)
         .map_err(|err| laravel::Error::msg(format!("Failed to encode consent cookie: {err}")))?;
 
-    CookieConsentUpdated {
+    if let Err(err) = (CookieConsentUpdated {
         policy_version: prior.policy_version.clone(),
         categories,
         decided: true,
         gpc_active: prior.gpc_active,
         country: prior.country.clone(),
         updated_at: now,
-    }
+    })
     .dispatch()
-    .await?;
+    .await
+    {
+        tracing::error!(
+            error = %err,
+            "Failed to dispatch CookieConsentUpdated event"
+        );
+    }
 
     let next_state = ConsentState {
         decided: true,
@@ -116,23 +164,29 @@ pub async fn destroy(
     consent: Inject<CookieConsentService>,
     request: Request,
 ) -> laravel::Result<Response> {
-    if !consent.config().enabled {
+    if !consent.config().enabled || consent.config().geo_mode_parsed() == crate::GeoMode::Never {
         return Err(laravel::abort(404));
     }
 
     let now = laravel::now().timestamp().as_second();
-    let prior = consent.evaluate(&request);
+    let next_state = consent.evaluate_undecided(&request);
 
-    CookieConsentUpdated {
-        policy_version: prior.policy_version.clone(),
-        categories: ConsentCategories::necessary_only(),
+    if let Err(err) = (CookieConsentUpdated {
+        policy_version: next_state.policy_version.clone(),
+        categories: next_state.categories,
         decided: false,
-        gpc_active: prior.gpc_active,
-        country: prior.country.clone(),
+        gpc_active: next_state.gpc_active,
+        country: next_state.country.clone(),
         updated_at: now,
-    }
+    })
     .dispatch()
-    .await?;
+    .await
+    {
+        tracing::error!(
+            error = %err,
+            "Failed to dispatch CookieConsentUpdated reset event"
+        );
+    }
 
     let removal = consent.removal_cookie();
     if request.header("x-inertia").is_some() {
@@ -143,10 +197,13 @@ pub async fn destroy(
             .into_response());
     }
 
-    Ok(Json(serde_json::json!({ "cleared": true }))
-        .without_cookie(removal)
-        .with_header("cache-control", "private, no-store")
-        .into_response())
+    Ok(Json(serde_json::json!({
+        "cleared": true,
+        "state": next_state,
+    }))
+    .without_cookie(removal)
+    .with_header("cache-control", "private, no-store")
+    .into_response())
 }
 
 /// Resolves a safe same-origin redirect target from the `Referer` header, falling back to `"/"`.

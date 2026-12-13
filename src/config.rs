@@ -39,11 +39,12 @@ impl GeoMode {
     }
 }
 
-/// ISO-3166 alpha-2 country codes for EU + EEA + UK + Switzerland (GDPR / ePrivacy scope).
+/// ISO-3166 alpha-2 country codes for EU + EEA + UK + Switzerland + separately coded EU
+/// outermost regions/territories (GDPR / ePrivacy scope).
 pub const EU_EEA_UK_CH_COUNTRIES: &[&str] = &[
-    "AT", "BE", "BG", "CH", "CY", "CZ", "DE", "DK", "EE", "ES", "FI", "FR", "GB", "GR", "HR",
-    "HU", "IE", "IS", "IT", "LI", "LT", "LU", "LV", "MT", "NL", "NO", "PL", "PT", "RO", "SE",
-    "SI", "SK",
+    "AT", "AX", "BE", "BG", "CH", "CY", "CZ", "DE", "DK", "EE", "ES", "FI", "FR", "GB", "GF",
+    "GP", "GR", "HR", "HU", "IE", "IS", "IT", "LI", "LT", "LU", "LV", "MF", "MQ", "MT", "NL",
+    "NO", "PL", "PT", "RE", "RO", "SE", "SI", "SK", "YT",
 ];
 
 /// Returns `true` when the two-letter country code falls within EU/EEA/UK/CH GDPR scope.
@@ -132,13 +133,27 @@ impl CookieConsentConfig {
         }
     }
 
+    /// Validates `COOKIE_CONSENT_POLICY_VERSION` without silently substituting an older version.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the trimmed version is empty, exceeds 32 bytes, or contains
+    /// control characters.
+    pub fn validate_policy_version(&self) -> Result<&str, String> {
+        let trimmed = self.policy_version.trim();
+        if trimmed.is_empty() || trimmed.len() > 32 || trimmed.chars().any(char::is_control) {
+            return Err(
+                "COOKIE_CONSENT_POLICY_VERSION must contain 1..=32 non-control bytes.".to_owned(),
+            );
+        }
+        Ok(trimmed)
+    }
+
     #[must_use]
     pub fn normalized_policy_version(&self) -> &str {
-        let trimmed = self.policy_version.trim();
-        if !trimmed.is_empty() && trimmed.len() <= 32 {
-            trimmed
-        } else {
-            DEFAULT_POLICY_VERSION
+        match self.validate_policy_version() {
+            Ok(v) => v,
+            Err(_) => DEFAULT_POLICY_VERSION,
         }
     }
 
@@ -153,12 +168,13 @@ impl CookieConsentConfig {
             || trimmed.len() < 2
             || trimmed.contains("//")
             || trimmed.contains("..")
+            || trimmed.contains(['?', '#'])
             || trimmed
                 .bytes()
                 .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
         {
             return Err(format!(
-                "Invalid COOKIE_CONSENT_PATH '{trimmed}'; must start with '/'."
+                "Invalid COOKIE_CONSENT_PATH '{trimmed}'; must start with '/' and omit queries/fragments."
             ));
         }
         Ok(trimmed.to_owned())

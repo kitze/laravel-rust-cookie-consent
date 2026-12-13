@@ -35,8 +35,15 @@ impl ServiceProvider for CookieConsentServiceProvider {
         let cfg = app.config().section::<CookieConsentConfig>().clone();
         app.singleton(async |app| {
             let config = app.config().section::<CookieConsentConfig>().clone();
+            config
+                .validate_policy_version()
+                .map_err(laravel::Error::msg)?;
             Ok(CookieConsentService::new(config))
         });
+
+        if !cfg.enabled {
+            return;
+        }
 
         let path = cfg.normalized_path().unwrap_or_else(|err| {
             tracing::warn!(

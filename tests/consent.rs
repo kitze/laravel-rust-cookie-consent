@@ -125,9 +125,30 @@ async fn consent_lifecycle_accept_custom_reset_and_event_dispatch(
         .await
         .assert_unprocessable();
 
-    // 6. DELETE /consent clears cookie and dispatches event.
-    app.delete("/consent").await.assert_ok();
+    // 6. DELETE /consent with the issued cookie returns a removal directive and clears consent.
+    let del_resp = app
+        .delete("/consent")
+        .header("cookie", &set_cookie)
+        .await;
+    del_resp.assert_ok();
+    let del_set_cookie = del_resp
+        .header("set-cookie")
+        .expect("DELETE must emit removal Set-Cookie header")
+        .to_ascii_lowercase();
+    assert!(
+        del_set_cookie.contains("cookie_consent=")
+            && del_set_cookie.contains("path=/")
+            && (del_set_cookie.contains("max-age=0") || del_set_cookie.contains("expires=")),
+        "expected removal cookie directive, got: {del_set_cookie}"
+    );
     events.assert_dispatched_times::<CookieConsentUpdated>(3);
+
+    // Subsequent GET without cookie reflects undecided state under Always mode.
+    let after_reset = parse_state(app.get("/consent").await.json());
+    assert!(!after_reset.decided);
+    assert!(after_reset.banner_required);
+    assert_eq!(after_reset.decided_at, None);
+    assert_eq!(after_reset.categories, ConsentCategories::necessary_only());
 
     Ok(())
 }
@@ -305,4 +326,365 @@ fn build_cookie_works_outside_app_context_and_decoder_rejects_oversized_input() 
     let huge = "A".repeat(4096);
     assert_eq!(decode_consent_cookie(&huge), None);
     assert_eq!(decode_consent_cookie(""), None);
+}
+
+const SHARED_APP_KEY: &str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+fn create_shared_v1_eu_only() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(CookieConsentServiceProvider);
+        })
+        .with_envs([
+            ("APP_KEY", SHARED_APP_KEY),
+            ("COOKIE_CONSENT_ENABLED", "true"),
+            ("COOKIE_CONSENT_GEO_MODE", "eu_only"),
+            ("COOKIE_CONSENT_POLICY_VERSION", "2026-01"),
+        ])
+        .create()
+}
+
+fn create_shared_v2_eu_only() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(CookieConsentServiceProvider);
+        })
+        .with_envs([
+            ("APP_KEY", SHARED_APP_KEY),
+            ("COOKIE_CONSENT_ENABLED", "true"),
+            ("COOKIE_CONSENT_GEO_MODE", "eu_only"),
+            ("COOKIE_CONSENT_POLICY_VERSION", "2026-02"),
+        ])
+        .create()
+}
+
+#[test]
+fn eu_territories_policy_version_and_path_validation() {
+    for territory in ["AX", "GF", "GP", "MF", "MQ", "RE", "YT"] {
+        assert!(
+            is_eu_eea_country(territory),
+            "EU territory {territory} should be classified as EU"
+        );
+    }
+    for non_eu in ["BL", "PF", "PM", "NC", "GL", "FO", "US"] {
+        assert!(
+            !is_eu_eea_country(non_eu),
+            "non-EU territory {non_eu} should not be classified as EU"
+        );
+    }
+
+    let mut cfg = CookieConsentConfig::default();
+    cfg.policy_version = "".into();
+    assert!(cfg.validate_policy_version().is_err());
+    cfg.policy_version = "   ".into();
+    assert!(cfg.validate_policy_version().is_err());
+    cfg.policy_version = "x".repeat(32);
+    assert!(cfg.validate_policy_version().is_ok());
+    cfg.policy_version = "x".repeat(33);
+    assert!(cfg.validate_policy_version().is_err());
+
+    cfg.path = "/consent?source=banner".into();
+    assert!(cfg.normalized_path().is_err());
+    cfg.path = "/consent#top".into();
+    assert!(cfg.normalized_path().is_err());
+}
+
+#[laravel::test(app = create_v2_policy)]
+async fn rejects_stale_policy_acceptance_and_empty_or_contradictory_inputs(
+    app: Application,
+) -> laravel::Result<()> {
+    let events = event::fake();
+
+    // Stale policyVersion acceptance returns 409 Conflict with no consent cookie or event.
+    let stale_accept = app
+        .post("/consent")
+        .json(json!({ "preset": "accept_all", "policyVersion": "2026-01" }))
+        .await;
+    stale_accept.assert_status(409);
+    assert!(
+        !stale_accept
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.starts_with("cookie_consent=")),
+        "stale acceptance must not set cookie_consent"
+    );
+    events.assert_not_dispatched::<CookieConsentUpdated>();
+
+    // Refusal with an older policyVersion remains allowed.
+    let stale_reject = app
+        .post("/consent")
+        .json(json!({ "preset": "reject_all", "policyVersion": "2026-01" }))
+        .await;
+    stale_reject.assert_ok();
+    assert!(
+        stale_reject
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.starts_with("cookie_consent=")),
+        "stale refusal must still set cookie_consent"
+    );
+    events.assert_dispatched_times::<CookieConsentUpdated>(1);
+
+    // Empty, misspelled, null-only, blank preset, and contradictory inputs all return 422.
+    for bad in [
+        json!({}),
+        json!({ "analitics": true }),
+        json!({ "analytics": null }),
+        json!({ "preset": "   " }),
+        json!({ "preset": "accept_all", "marketing": false }),
+    ] {
+        let resp = app.post("/consent").json(bad.clone()).await;
+        resp.assert_unprocessable();
+        assert!(
+            !resp
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|v| v.starts_with("cookie_consent=")),
+            "bad payload {bad} must not set cookie_consent"
+        );
+    }
+    events.assert_dispatched_times::<CookieConsentUpdated>(1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_policy_bump_never_reverses_non_eu_rejection_to_accept_all() -> laravel::Result<()> {
+    let app_v1 = create_shared_v1_eu_only();
+    let reject_resp = app_v1
+        .post("/consent")
+        .header("cf-ipcountry", "US")
+        .json(json!({ "preset": "reject_all", "policyVersion": "2026-01" }))
+        .await;
+    reject_resp.assert_ok();
+    let v1_cookie = reject_resp
+        .header("set-cookie")
+        .expect("v1 consent cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Verify v1 recognizes the genuine encrypted cookie as decided rejection.
+    let v1_state = parse_state(
+        app_v1
+            .get("/consent")
+            .header("cf-ipcountry", "US")
+            .header("cookie", &v1_cookie)
+            .await
+            .json(),
+    );
+    assert!(v1_state.decided);
+    assert_eq!(v1_state.categories, ConsentCategories::necessary_only());
+
+    // Submit the exact same genuine v1 cookie to v2 app for a US visitor without GPC.
+    let app_v2 = create_shared_v2_eu_only();
+    let v2_state = parse_state(
+        app_v2
+            .get("/consent")
+            .header("cf-ipcountry", "US")
+            .header("cookie", &v1_cookie)
+            .await
+            .json(),
+    );
+    assert!(!v2_state.decided);
+    assert!(v2_state.banner_required);
+    assert_eq!(v2_state.policy_version, "2026-02");
+    assert_eq!(v2_state.categories, ConsentCategories::necessary_only());
+
+    Ok(())
+}
+
+fn create_geo_never() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(CookieConsentServiceProvider);
+        })
+        .with_envs([
+            ("COOKIE_CONSENT_ENABLED", "true"),
+            ("COOKIE_CONSENT_GEO_MODE", "never"),
+            ("COOKIE_CONSENT_DEFAULT_ANALYTICS", "true"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = create_geo_never)]
+async fn geo_mode_never_rejects_updates_and_resets_consistently(
+    app: Application,
+) -> laravel::Result<()> {
+    let events = event::fake();
+
+    let state = parse_state(app.get("/consent").await.json());
+    assert!(!state.decided);
+    assert!(!state.banner_required);
+    assert!(state.allows_analytics());
+
+    app.post("/consent")
+        .json(json!({ "preset": "reject_all" }))
+        .await
+        .assert_status(404);
+    app.delete("/consent").await.assert_status(404);
+    events.assert_not_dispatched::<CookieConsentUpdated>();
+
+    Ok(())
+}
+
+fn create_disabled_with_custom_route() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(CookieConsentServiceProvider);
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get("/consent", || async { "custom-app-route" });
+            });
+        })
+        .with_envs([("COOKIE_CONSENT_ENABLED", "false")])
+        .create()
+}
+
+#[laravel::test(app = create_disabled_with_custom_route)]
+async fn disabled_switch_skips_route_registration_while_keeping_service(
+    app: Application,
+) -> laravel::Result<()> {
+    let resp = app.get("/consent").await;
+    resp.assert_ok();
+    assert_eq!(resp.text(), "custom-app-route");
+
+    let svc = app.resolve::<CookieConsentService>().await;
+    assert!(!svc.config().enabled);
+    Ok(())
+}
+
+fn create_gpc_unhonored() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(CookieConsentServiceProvider);
+        })
+        .with_envs([
+            ("COOKIE_CONSENT_ENABLED", "true"),
+            ("COOKIE_CONSENT_GEO_MODE", "eu_only"),
+            ("COOKIE_CONSENT_HONOR_GPC", "false"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = create_gpc_unhonored)]
+async fn reports_gpc_signal_presence_separately_from_enforcement(
+    app: Application,
+) -> laravel::Result<()> {
+    let resp = app
+        .get("/consent")
+        .header("cf-ipcountry", "US")
+        .header("sec-gpc", "1")
+        .await;
+    resp.assert_ok();
+    let state = parse_state(resp.json());
+    assert!(state.gpc_active);
+    assert!(state.allows_analytics());
+    assert!(state.allows_marketing());
+    Ok(())
+}
+
+fn create_invalid_policy_version_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(CookieConsentServiceProvider);
+        })
+        .with_envs([("COOKIE_CONSENT_POLICY_VERSION", "   ")])
+        .create()
+}
+
+#[laravel::test(app = create_invalid_policy_version_app)]
+async fn invalid_policy_version_fails_singleton_resolution(
+    _app: Application,
+) -> laravel::Result<()> {
+    let err = laravel::container::resolve::<CookieConsentService>()
+        .await
+        .expect_err("blank policy version must fail singleton resolution");
+    assert!(err.to_string().contains("COOKIE_CONSENT_POLICY_VERSION"));
+    Ok(())
+}
+
+#[laravel::test(app = create_eu_only)]
+async fn reset_event_and_response_match_post_reset_effective_state(
+    app: Application,
+) -> laravel::Result<()> {
+    let events = event::fake();
+
+    // Non-EU visitor without GPC: resetting returns effective state accept_all.
+    let del_us = app.delete("/consent").header("cf-ipcountry", "US").await;
+    del_us.assert_ok();
+    let body = del_us.json();
+    assert_eq!(body["cleared"], json!(true));
+    let reset_state: ConsentState = serde_json::from_value(body["state"].clone()).unwrap();
+    assert_eq!(reset_state.categories, ConsentCategories::accept_all());
+    events.assert_dispatched_where::<CookieConsentUpdated>(|e| {
+        !e.decided && e.categories == ConsentCategories::accept_all()
+    });
+
+    // Non-EU visitor WITH GPC: resetting returns necessary_only.
+    let del_gpc = app
+        .delete("/consent")
+        .header("cf-ipcountry", "US")
+        .header("sec-gpc", "1")
+        .await;
+    del_gpc.assert_ok();
+    let gpc_state: ConsentState = serde_json::from_value(del_gpc.json()["state"].clone()).unwrap();
+    assert_eq!(gpc_state.categories, ConsentCategories::necessary_only());
+
+    // EU territory AX requires banner and denies optional categories.
+    let ax_state = parse_state(app.get("/consent").header("cf-ipcountry", "AX").await.json());
+    assert!(ax_state.banner_required);
+    assert_eq!(ax_state.categories, ConsentCategories::necessary_only());
+
+    Ok(())
+}
+
+fn create_failing_listener_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(CookieConsentServiceProvider);
+        })
+        .with_events(|events, _| {
+            events.listen(|_e: laravel::event::Event<CookieConsentUpdated>| async {
+                Err::<(), laravel::Error>(laravel::Error::msg("audit database unavailable"))
+            });
+        })
+        .with_envs([
+            ("COOKIE_CONSENT_ENABLED", "true"),
+            ("COOKIE_CONSENT_GEO_MODE", "always"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = create_failing_listener_app)]
+async fn listener_failure_does_not_block_consent_update_or_reset_delivery(
+    app: Application,
+) -> laravel::Result<()> {
+    let update_resp = app
+        .post("/consent")
+        .json(json!({ "preset": "reject_all" }))
+        .await;
+    update_resp.assert_ok();
+    assert!(update_resp.header("set-cookie").is_some());
+
+    let del_resp = app.delete("/consent").await;
+    del_resp.assert_ok();
+    assert!(del_resp.header("set-cookie").is_some());
+
+    Ok(())
 }

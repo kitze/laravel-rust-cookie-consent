@@ -72,37 +72,67 @@ impl CookieConsentService {
     }
 
     /// Resolves the effective [`ConsentState`] for `request`, evaluating:
-    /// 1. Existing decrypted consent cookie (must match `COOKIE_CONSENT_POLICY_VERSION`).
+    /// 1. Existing decrypted consent cookie (must match `COOKIE_CONSENT_POLICY_VERSION`; a valid
+    ///    cookie from an older policy version re-prompts with optional categories denied rather
+    ///    than silently falling back to non-EU auto-acceptance).
     /// 2. `Sec-GPC: 1` Global Privacy Control header (when `COOKIE_CONSENT_HONOR_GPC=true`).
     /// 3. Geo targeting mode (`always`, `eu_only` via `COOKIE_CONSENT_COUNTRY_HEADER`, or `never`).
     #[must_use]
     pub fn evaluate(&self, request: &Request) -> ConsentState {
-        let policy_version = self.config.normalized_policy_version().to_owned();
+        let valid_policy = self.config.validate_policy_version().ok();
+        let policy_version = valid_policy
+            .unwrap_or(crate::config::DEFAULT_POLICY_VERSION)
+            .to_owned();
         let endpoint = self
             .config
             .normalized_path()
             .unwrap_or_else(|_| DEFAULT_CONSENT_PATH.to_owned());
         let privacy_url = self.config.normalized_privacy_url().to_owned();
-        let gpc_active = self.config.honor_gpc && has_gpc_signal(request);
+        let gpc_active = has_gpc_signal(request);
+        let enforce_gpc = self.config.honor_gpc && gpc_active;
         let country = extract_country(request, self.config.normalized_country_header());
 
         if !self.config.enabled || self.config.geo_mode_parsed() == GeoMode::Never {
-            let categories = if gpc_active {
-                ConsentCategories::necessary_only()
-            } else {
-                ConsentCategories {
-                    necessary: true,
-                    analytics: self.config.default_analytics,
-                    marketing: self.config.default_marketing,
-                    preferences: self.config.default_preferences,
-                }
-            };
+            return self.build_disabled_or_never_state(
+                policy_version,
+                endpoint,
+                privacy_url,
+                gpc_active,
+                enforce_gpc,
+                country,
+            );
+        }
+
+        // Check existing consent cookie; distinguish current-version decisions from outdated
+        // decisions so a policy bump never silently converts an explicit refusal into `accept_all`.
+        if let Some(raw_cookie) = request.cookie(self.config.normalized_cookie_name())
+            && let Some(stored) = decode_consent_cookie(&raw_cookie)
+        {
+            if valid_policy.is_some_and(|v| stored.v == v) {
+                return ConsentState {
+                    decided: true,
+                    banner_required: false,
+                    gpc_active,
+                    policy_version,
+                    categories: ConsentCategories {
+                        necessary: true,
+                        analytics: stored.a,
+                        marketing: stored.m,
+                        preferences: stored.p,
+                    },
+                    decided_at: Some(stored.ts),
+                    endpoint,
+                    privacy_url,
+                    country,
+                };
+            }
+
             return ConsentState {
                 decided: false,
-                banner_required: false,
+                banner_required: true,
                 gpc_active,
                 policy_version,
-                categories,
+                categories: ConsentCategories::necessary_only(),
                 decided_at: None,
                 endpoint,
                 privacy_url,
@@ -110,30 +140,92 @@ impl CookieConsentService {
             };
         }
 
-        // Check existing consent cookie; version mismatch invalidates stale consent cleanly.
-        if let Some(raw_cookie) = request.cookie(self.config.normalized_cookie_name())
-            && let Some(stored) = decode_consent_cookie(&raw_cookie)
-            && stored.v == policy_version
-        {
-            return ConsentState {
-                decided: true,
-                banner_required: false,
-                gpc_active,
+        self.build_undecided_state(
+            policy_version,
+            endpoint,
+            privacy_url,
+            gpc_active,
+            enforce_gpc,
+            country,
+        )
+    }
+
+    /// Resolves the effective undecided [`ConsentState`] for `request`, ignoring any existing
+    /// consent cookie (used to report accurate post-reset state on `DELETE /consent`).
+    #[must_use]
+    pub fn evaluate_undecided(&self, request: &Request) -> ConsentState {
+        let policy_version = self.config.normalized_policy_version().to_owned();
+        let endpoint = self
+            .config
+            .normalized_path()
+            .unwrap_or_else(|_| DEFAULT_CONSENT_PATH.to_owned());
+        let privacy_url = self.config.normalized_privacy_url().to_owned();
+        let gpc_active = has_gpc_signal(request);
+        let enforce_gpc = self.config.honor_gpc && gpc_active;
+        let country = extract_country(request, self.config.normalized_country_header());
+
+        if !self.config.enabled || self.config.geo_mode_parsed() == GeoMode::Never {
+            return self.build_disabled_or_never_state(
                 policy_version,
-                categories: ConsentCategories {
-                    necessary: true,
-                    analytics: stored.a,
-                    marketing: stored.m,
-                    preferences: stored.p,
-                },
-                decided_at: Some(stored.ts),
                 endpoint,
                 privacy_url,
+                gpc_active,
+                enforce_gpc,
                 country,
-            };
+            );
         }
 
-        // Visitor has not decided under the current policy version.
+        self.build_undecided_state(
+            policy_version,
+            endpoint,
+            privacy_url,
+            gpc_active,
+            enforce_gpc,
+            country,
+        )
+    }
+
+    fn build_disabled_or_never_state(
+        &self,
+        policy_version: String,
+        endpoint: String,
+        privacy_url: String,
+        gpc_active: bool,
+        enforce_gpc: bool,
+        country: Option<String>,
+    ) -> ConsentState {
+        let categories = if enforce_gpc {
+            ConsentCategories::necessary_only()
+        } else {
+            ConsentCategories {
+                necessary: true,
+                analytics: self.config.default_analytics,
+                marketing: self.config.default_marketing,
+                preferences: self.config.default_preferences,
+            }
+        };
+        ConsentState {
+            decided: false,
+            banner_required: false,
+            gpc_active,
+            policy_version,
+            categories,
+            decided_at: None,
+            endpoint,
+            privacy_url,
+            country,
+        }
+    }
+
+    fn build_undecided_state(
+        &self,
+        policy_version: String,
+        endpoint: String,
+        privacy_url: String,
+        gpc_active: bool,
+        enforce_gpc: bool,
+        country: Option<String>,
+    ) -> ConsentState {
         let requires_opt_in = match self.config.geo_mode_parsed() {
             GeoMode::Always => true,
             GeoMode::EuOnly => match country.as_deref() {
@@ -158,7 +250,7 @@ impl CookieConsentService {
             }
         } else {
             // Non-EU visitor in `eu_only` mode: no banner needed, unless GPC denies tracking.
-            let categories = if gpc_active {
+            let categories = if enforce_gpc {
                 ConsentCategories::necessary_only()
             } else {
                 ConsentCategories::accept_all()
